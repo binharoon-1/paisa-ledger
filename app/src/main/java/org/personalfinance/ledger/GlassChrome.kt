@@ -16,7 +16,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.blur
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -37,9 +39,9 @@ internal fun GlassBackdrop(appearance: Appearance) {
     val light = appearance == Appearance.LIGHT
     val teal = if (light) Color(0xFFA2E9DC) else Color(0xFF17483F)
     val violet = if (light) Color(0xFFD6C5FF) else Color(0xFF36244F)
-    Canvas(Modifier.fillMaxSize().blur(32.dp)) {
+    Canvas(Modifier.fillMaxSize().graphicsLayer()) {
         fun glow(color: Color, center: Offset, radius: Float) {
-            drawCircle(Brush.radialGradient(listOf(color.copy(alpha = .68f), Color.Transparent), center, radius),
+            drawCircle(Brush.radialGradient(listOf(color.copy(alpha = .62f), color.copy(alpha = .26f), color.copy(alpha = 0f)), center, radius),
                 radius, center)
         }
         glow(teal, Offset(size.width * .14f, size.height * .12f), size.width * .68f)
@@ -61,7 +63,6 @@ internal fun Modifier.glass(radius: Int = 24, opacity: Float = .68f): Modifier {
 internal fun GlassTabs(tabs: List<String>, selected: String, onSelect: (String) -> Unit) {
     val colors = MaterialTheme.colorScheme
     val selectedIndex = tabs.indexOf(selected).coerceAtLeast(0)
-    val currentIndex by rememberUpdatedState(selectedIndex)
     val selectTab by rememberUpdatedState(onSelect)
     val rightToLeft = LocalLayoutDirection.current == LayoutDirection.Rtl
     var dragging by remember { mutableStateOf(false) }
@@ -74,10 +75,10 @@ internal fun GlassTabs(tabs: List<String>, selected: String, onSelect: (String) 
                 indicatorPosition.snapTo(it)
                 releasePosition = null
             }
-            indicatorPosition.animateTo(selectedIndex.toFloat(), androidx.compose.animation.core.tween(NAV_MOTION_MS))
+            indicatorPosition.animateTo(selectedIndex.toFloat(), navigationTween())
         }
     }
-    val position = if (dragging) dragPosition else releasePosition ?: indicatorPosition.value
+    val hovered by remember { derivedStateOf { if (dragging) dragPosition.roundToInt() else null } }
 
     Box(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 14.dp, vertical = 8.dp)) {
         BoxWithConstraints(
@@ -88,7 +89,10 @@ internal fun GlassTabs(tabs: List<String>, selected: String, onSelect: (String) 
             val slotPixels = with(LocalDensity.current) { slotWidth.toPx() }
             val indicator = RoundedCornerShape(28.dp)
             Box(
-                Modifier.offset(x = slotWidth * position).width(slotWidth).height(49.dp)
+                Modifier.width(slotWidth).height(49.dp).graphicsLayer {
+                    val position = if (dragging) dragPosition else releasePosition ?: indicatorPosition.value
+                    translationX = slotPixels * position * if (rightToLeft) -1f else 1f
+                }
                     .padding(horizontal = 3.dp)
                     .background(colors.secondaryContainer.copy(alpha = .92f), indicator)
                     .border(1.dp, colors.onSecondaryContainer.copy(alpha = .18f), indicator)
@@ -96,11 +100,10 @@ internal fun GlassTabs(tabs: List<String>, selected: String, onSelect: (String) 
             Row(Modifier.fillMaxWidth()) {
                 tabs.forEachIndexed { index, tab ->
                     val active = tab == selected
-                    val label = if (tab == "Transactions") "Activity" else tab
                     val dragHandle = if (active) Modifier.pointerInput(tabs, slotPixels, rightToLeft) {
                         detectHorizontalDragGestures(
                             onDragStart = {
-                                dragPosition = currentIndex.toFloat()
+                                dragPosition = releasePosition ?: indicatorPosition.value
                                 dragging = true
                             },
                             onDragCancel = {
@@ -122,12 +125,18 @@ internal fun GlassTabs(tabs: List<String>, selected: String, onSelect: (String) 
                         Modifier.weight(1f).height(49.dp).then(dragHandle)
                             .clip(indicator)
                             .selectable(active, role = Role.Tab) { selectTab(tab) }
-                            .semantics { contentDescription = label },
+                            .semantics { contentDescription = tab },
                         contentAlignment = Alignment.Center
                     ) {
-                        val highlighted = index == position.roundToInt()
-                        val content = if (highlighted) colors.onSecondaryContainer else colors.onSurfaceVariant
-                        CompositionLocalProvider(LocalContentColor provides content) { FinanceIcon(tab) }
+                        val highlighted = index == (hovered ?: selectedIndex)
+                        val content by androidx.compose.animation.animateColorAsState(
+                            if (highlighted) colors.onSecondaryContainer else colors.onSurfaceVariant,
+                            tween(CONTROL_MOTION_MS), label = "Tab tint")
+                        val emphasis = animateFloatAsState(if (highlighted) 1.12f else 1f,
+                            navigationTween(), label = "Selected tab")
+                        Box(Modifier.graphicsLayer { scaleX = emphasis.value; scaleY = scaleX }) {
+                            CompositionLocalProvider(LocalContentColor provides content) { FinanceIcon(tab) }
+                        }
                     }
                 }
             }
@@ -141,21 +150,17 @@ internal fun tabDragPosition(current: Float, delta: Float, count: Int): Float =
 @Composable
 internal fun GlassAddButton(open: Boolean, onClick: () -> Unit) {
     val iconColor = MaterialTheme.colorScheme.primary
+    val rotation = animateFloatAsState(if (open) 45f else 0f, navigationTween(), label = "Add menu")
     val interactions = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
     Box(Modifier.pressMotion(interactions).size(48.dp).glass(radius = 24, opacity = .84f)
         .clickable(interactionSource = interactions, indication = null, role = Role.Button, onClick = onClick)
         .semantics { contentDescription = if (open) "Close transaction actions" else "Add transaction" },
         contentAlignment = Alignment.Center) {
-        Canvas(Modifier.size(20.dp)) {
+        Canvas(Modifier.size(20.dp).graphicsLayer { rotationZ = rotation.value }) {
             val inset = size.width * .15f
             val color = iconColor
-            if (open) {
-                drawLine(color, Offset(inset, inset), Offset(size.width - inset, size.height - inset), 2.dp.toPx())
-                drawLine(color, Offset(size.width - inset, inset), Offset(inset, size.height - inset), 2.dp.toPx())
-            } else {
-                drawLine(color, Offset(inset, center.y), Offset(size.width - inset, center.y), 2.dp.toPx())
-                drawLine(color, Offset(center.x, inset), Offset(center.x, size.height - inset), 2.dp.toPx())
-            }
+            drawLine(color, Offset(inset, center.y), Offset(size.width - inset, center.y), 2.dp.toPx())
+            drawLine(color, Offset(center.x, inset), Offset(center.x, size.height - inset), 2.dp.toPx())
         }
     }
 }
@@ -186,7 +191,9 @@ internal fun GlassTransactionActions(showLoans: Boolean, onLoans: () -> Unit, on
 
 @Composable
 private fun ActionRow(symbol: String, label: String, color: Color, onClick: () -> Unit) {
-    Row(Modifier.fillMaxWidth().glass(radius = 16).clickable(role = Role.Button, onClick = onClick)
+    val interaction = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+    Row(Modifier.fillMaxWidth().pressMotion(interaction).glass(radius = 16)
+        .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
         .padding(horizontal = 12.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.size(32.dp).background(color.copy(alpha = .16f), RoundedCornerShape(10.dp)),

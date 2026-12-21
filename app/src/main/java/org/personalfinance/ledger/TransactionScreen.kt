@@ -21,13 +21,11 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 @Composable
-internal fun TransactionScreen(repository: LedgerRepository, openingDate: String, startKind: TransactionKind? = null, onClose: (() -> Unit)? = null) {
-    val accounts by repository.activeAccounts.collectAsStateWithLifecycle(emptyList())
-    val categories by repository.activeCategories.collectAsStateWithLifecycle(emptyList())
-    val allPeople by repository.allPeople.collectAsStateWithLifecycle(emptyList())
-    val people by repository.people.collectAsStateWithLifecycle(emptyList())
-    val loans by repository.activeLoans.collectAsStateWithLifecycle(emptyList())
-    val history by repository.history.collectAsStateWithLifecycle(emptyList())
+internal fun TransactionScreen(repository: LedgerRepository, openingDate: String, startKind: TransactionKind? = null,
+    onClose: (() -> Unit)? = null,
+    historyRows: kotlinx.coroutines.flow.StateFlow<List<HistoryRow>?>? = null,
+    listState: androidx.compose.foundation.lazy.LazyListState = androidx.compose.foundation.lazy.rememberLazyListState()
+) {
     val scope = rememberCoroutineScope()
     var editingId by rememberSaveable { mutableStateOf<Long?>(null) }
     var detail by remember { mutableStateOf<HistoryRow?>(null) }
@@ -51,7 +49,7 @@ internal fun TransactionScreen(repository: LedgerRepository, openingDate: String
     var error by remember { mutableStateOf<String?>(null) }
 
     androidx.activity.compose.BackHandler(enabled = adding) {
-        if (!saving) { if (onClose != null) onClose() else adding = false }
+        if (!saving) { error = null; if (onClose != null) onClose() else adding = false }
     }
     if (!adding) {
         detail?.let { transaction ->
@@ -86,15 +84,21 @@ internal fun TransactionScreen(repository: LedgerRepository, openingDate: String
                 }
             }
         }
+        val loaded = historyRows?.collectAsStateWithLifecycle()?.value
+        val history = loaded.orEmpty()
         val matching = remember(history, filter, typeFilter) {
             val query = filter.trim()
+            if (query.isEmpty() && typeFilter.isEmpty()) return@remember history
             history.filter {
-                (typeFilter.isEmpty() || it.kind == typeFilter) &&
-                    "${it.date} ${TransactionKind.valueOf(it.kind).label} ${it.account} ${it.note}"
-                        .contains(query, ignoreCase = true)
+                if (typeFilter.isNotEmpty() && it.kind != typeFilter) return@filter false
+                query.isEmpty() || listOfNotNull(it.date, TransactionKind.valueOf(it.kind).label, it.account, it.note,
+                        it.person, it.category, it.destination, displayPkr(it.amount), formatPkr(it.amount))
+                        .any { field -> field.contains(query, ignoreCase = true) }
             }
         }
+        val grouped = remember(matching) { matching.groupBy { it.date } }
         LazyColumn(
+            state = listState,
             modifier = Modifier.fillMaxSize(),
             verticalArrangement = Arrangement.spacedBy(10.dp),
             contentPadding = PaddingValues(bottom = 12.dp)
@@ -102,13 +106,13 @@ internal fun TransactionScreen(repository: LedgerRepository, openingDate: String
             item(key = "controls") {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                    TransactionSearch(filter) { filter = it }
+                    TransactionSearch(filter) { filter = it; listState.requestScrollToItem(0) }
                     Choice("All types", typeFilter, listOf("" to "All types") +
-                        TransactionKind.entries.map { it.name to it.label }) { typeFilter = it }
+                        TransactionKind.entries.map { it.name to it.label }) { typeFilter = it; listState.requestScrollToItem(0) }
                 }
             }
-            if (matching.isEmpty()) item { Text("No matching transactions") }
-            matching.groupBy { it.date }.forEach { (day, transactions) ->
+            if (loaded != null && matching.isEmpty()) item { Text(if (history.isEmpty()) "No transactions yet" else "No matching transactions") }
+            grouped.forEach { (day, transactions) ->
                 item(key = "date-$day") {
                     Row(Modifier.padding(top = 10.dp, bottom = 3.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text(LocalDate.parse(day).format(java.time.format.DateTimeFormatter.ofPattern("EEE, d MMM yyyy")),
@@ -145,6 +149,11 @@ internal fun TransactionScreen(repository: LedgerRepository, openingDate: String
         return
     }
 
+    val accounts by repository.activeAccounts.collectAsStateWithLifecycle(emptyList())
+    val categories by repository.activeCategories.collectAsStateWithLifecycle(emptyList())
+    val allPeople by repository.allPeople.collectAsStateWithLifecycle(emptyList())
+    val people = remember(allPeople) { allPeople.filterNot { it.archived } }
+
     if (newCategory) GlassDialog(onDismissRequest = { if (!saving) newCategory = false }) {
         Column(Modifier.fillMaxWidth().glass(opacity = .98f).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -169,15 +178,32 @@ internal fun TransactionScreen(repository: LedgerRepository, openingDate: String
         }
     }
     val needsCategory = kind == TransactionKind.INCOME || kind == TransactionKind.EXPENSE
-    val canSave = !saving && account.isNotBlank() &&
+    val direction = kind.repaymentDirection
+    val day = date.trim()
+    val validDate = remember(day, openingDate) {
+        runCatching { LocalDate.parse(day).year in 1..9999 && day >= openingDate }.getOrDefault(false)
+    }
+    val repaymentChoices = if (direction != null && validDate) {
+        val movements by repository.loanMovements.collectAsStateWithLifecycle(emptyList())
+        remember(movements, direction, day, editingId) {
+            repaymentOptions(movements, direction, day, editingId)
+        }
+    } else emptyMap()
+    val limit = repaymentChoices[other]?.available()
+    val parsed = runCatching { parsePaisa(amount) }.getOrNull()
+    val tooMuch = limit != null && parsed != null && parsed.toBigInteger() > limit
+    LaunchedEffect(amount, other, date, account, kind, note) { error = null }
+    val canSave = !saving && validDate && accounts.any { it.id == account } &&
+        (direction == null || (limit != null && !tooMuch)) &&
         (kind in setOf(TransactionKind.MAHAANA_GAIN, TransactionKind.MAHAANA_LOSS) || other.isNotBlank()) &&
-        runCatching { parsePaisa(amount) > 0L }.getOrDefault(false)
+        parsed != null && parsed > 0L
     Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp)) {
         GlassField("Amount", amount, transformation = moneyGrouping, currencyAccent = transactionColor(kind.name)) {
             amount = it
         }
         Choice("Type", kind.name, TransactionKind.entries.map { it.name to it.label }) {
+            if (it == kind.name) return@Choice
             kind = TransactionKind.valueOf(it)
             other = ""
             if (kind == TransactionKind.MAHAANA_GAIN || kind == TransactionKind.MAHAANA_LOSS) {
@@ -185,6 +211,9 @@ internal fun TransactionScreen(repository: LedgerRepository, openingDate: String
             }
         }
         OpeningField("Date (YYYY-MM-DD)", date) { date = it }
+        if (!validDate) Text("Use YYYY-MM-DD on or after $openingDate.", color = MaterialTheme.colorScheme.error)
+        if (amount.isNotBlank() && (parsed == null || parsed <= 0L))
+            Text("Enter a positive amount with up to two decimal places.", color = MaterialTheme.colorScheme.error)
         Choice(if (kind == TransactionKind.TRANSFER) "From account" else "Account", account,
             accounts.filter { kind != TransactionKind.MAHAANA_GAIN && kind != TransactionKind.MAHAANA_LOSS || it.type == "SAVINGS" }
                 .map { it.id to it.name }) {
@@ -201,20 +230,39 @@ internal fun TransactionScreen(repository: LedgerRepository, openingDate: String
             TransactionKind.LEND, TransactionKind.BORROW -> {
                 Choice("Person", other, people.map { it.id to it.name }) { other = it }
                 OpeningField("New person's name", personName) { personName = it }
-                HomeControl("Add person", enabled = personName.isNotBlank()) {
-                    val name = personName
+                HomeControl("Add person", enabled = !saving && personName.isNotBlank()) {
+                    val name = personName.trim()
+                    val originalKind = kind
+                    saving = true
                     scope.launch {
-                        repository.addPerson(name)
-                        personName = ""
+                        try {
+                            val id = people.firstOrNull { it.name.equals(name, ignoreCase = true) }?.id
+                                ?: repository.addLookup(LookupGroup.PERSON, name, "")
+                            if (kind == originalKind) other = id
+                            personName = ""
+                        } catch (failure: CancellationException) {
+                            throw failure
+                        } catch (_: Exception) {
+                            error = "Could not add the person. Try again."
+                        } finally { saving = false }
                     }
                 }
             }
             TransactionKind.RECEIVE_REPAYMENT, TransactionKind.MAKE_REPAYMENT -> {
-                val direction = if (kind == TransactionKind.RECEIVE_REPAYMENT) Direction.RECEIVABLE else Direction.PAYABLE
-                val names = allPeople.associate { it.id to it.name }
-                Choice("Loan", other, loans.filter { it.direction == direction.name }.map {
-                    it.id to "${names[it.personId].orEmpty()} · ${it.id.take(8)}"
-                }) { other = it }
+                val eligible = allPeople.filter { it.id in repaymentChoices }
+                Choice("Person", other, eligible.map { it.id to it.name }) { other = it }
+                if (validDate) {
+                    val message = when {
+                        eligible.isEmpty() -> "Nothing available to repay on $day after existing repayments."
+                        limit == null -> "Choose a person with an outstanding balance on this date."
+                        tooMuch -> "Maximum on $day: PKR ${displayPkr(limit)} after existing repayments."
+                        else -> "Available on $day: PKR ${displayPkr(limit)}"
+                    }
+                    Text(message, style = MaterialTheme.typography.bodyMedium,
+                        color = if (tooMuch) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
+                    if (repaymentChoices[other].orEmpty().size > 1)
+                        Text("Applied to the oldest eligible loans first.", style = MaterialTheme.typography.bodySmall)
+                }
             }
             TransactionKind.MAHAANA_GAIN, TransactionKind.MAHAANA_LOSS -> Unit
         }
@@ -307,7 +355,9 @@ private fun TransactionTile(transaction: HistoryRow, onOpen: () -> Unit, onEdit:
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom,
             horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Column(Modifier.weight(1f).padding(bottom = 3.dp)) {
-                Text(transaction.account, style = MaterialTheme.typography.bodySmall)
+                Text(transaction.destination?.let { "${transaction.account} → $it" }
+                    ?: listOfNotNull(transaction.account, transaction.person ?: transaction.category).joinToString(" · "),
+                    style = MaterialTheme.typography.bodySmall)
                 if (transaction.note.isNotBlank()) {
                     Text(transaction.note, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1,
                         style = MaterialTheme.typography.labelSmall,

@@ -1,6 +1,6 @@
 package org.personalfinance.ledger
 
-import androidx.compose.foundation.Canvas
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -41,22 +41,20 @@ internal enum class HomePeriod(val label: String) {
 
 @Composable
 internal fun HomeScreen(
-    repository: LedgerRepository, settings: LedgerSettings,
+    dashboard: Dashboard, settings: LedgerSettings,
     accounts: List<AccountBalance>, loans: List<LoanBalance>, options: HomeOptions, onReport: () -> Unit
 ) {
-    val rows by repository.reportPostings.collectAsStateWithLifecycle(null)
     val today = LocalDate.now()
-    val cutover = LocalDate.parse(settings.date)
+    val cutover = remember(settings.date) { LocalDate.parse(settings.date) }
     var selected by rememberSaveable(options.period) { mutableStateOf(options.period) }
     var showPeriods by rememberSaveable { mutableStateOf(false) }
-    val postings = rows.orEmpty()
-    val latest = remember(postings, today) { postings.lastOrNull()?.date?.let(LocalDate::parse) ?: today }
-    val period = selected.resolve(today, cutover, latest)
-    val values = remember(postings, period) { totals(postings, period) }
-    val leaders = remember(postings, period, options.showTopTransactions) {
-        if (options.showTopTransactions) topCashFlowCategories(postings, period) else emptyMap()
-    }
-    val trend = remember(postings, selected, period) { homeTrends(postings, selected, period) }
+    val key = DashboardRequest(selected, cutover, today)
+    LaunchedEffect(key) { dashboard.select(key) }
+    val result by dashboard.summary.collectAsStateWithLifecycle()
+    val data = result?.takeIf { it.request == key }
+    val leaders = if (options.showTopTransactions) data?.leaders.orEmpty() else emptyMap()
+    val period = data?.period ?: selected.resolve(today, cutover, today)
+    androidx.activity.compose.ReportDrawnWhen { data != null }
     val cashAndSavings = accounts.fold(zero) { total, account -> total + account.amount.toBigInteger() }
     val lending = loans.filter { it.direction == Direction.RECEIVABLE.name }
         .fold(zero) { total, loan -> total + loan.amount.toBigInteger() }
@@ -86,17 +84,17 @@ internal fun HomeScreen(
             }
         }
         Row(Modifier.fillMaxWidth().weight(1f), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            CashFlowTile("Expenses", rows?.let { -values.expense }, trend.expenses, leaders["EXPENSE"].orEmpty(), Modifier.weight(1f), negative = true)
-            CashFlowTile("Income", rows?.let { values.income }, trend.income, leaders["INCOME"].orEmpty(), Modifier.weight(1f), negative = false)
+            CashFlowTile("Expenses", data?.expenses?.negate(), data?.trends?.expenses.orEmpty(), leaders["EXPENSE"].orEmpty(), Modifier.weight(1f), negative = true)
+            CashFlowTile("Income", data?.income, data?.trends?.income.orEmpty(), leaders["INCOME"].orEmpty(), Modifier.weight(1f), negative = false)
         }
         Column(
             Modifier.fillMaxWidth().glass()
                 .padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Text("Lendings & Borrowings", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-            LoanRow("Lendings", -lending)
+            LoanRow("Owed to you", lending)
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = .3f))
-            LoanRow("Borrowings", -borrowing)
+            LoanRow("You owe", -borrowing)
         }
         if (period.start < cutover) Text("Ledger coverage starts ${settings.date}.",
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -144,33 +142,40 @@ private fun CashFlowTile(
 
 @Composable
 private fun Sparkline(points: List<BigInteger>, color: Color, modifier: Modifier) {
+    // Build geometry once per size or series. Only the clip changes during a reveal.
     val progress = remember(points) { androidx.compose.animation.core.Animatable(0f) }
     LaunchedEffect(progress) {
-        progress.animateTo(1f, androidx.compose.animation.core.tween(NAV_MOTION_MS + 60))
+        if (points.isNotEmpty()) progress.animateTo(1f, androidx.compose.animation.core.tween(
+            480, easing = androidx.compose.animation.core.FastOutSlowInEasing))
     }
-    Canvas(modifier) {
-        if (points.isEmpty()) return@Canvas
+    Box(modifier.drawWithCache {
         val peak = points.maxOrNull()?.toDouble()?.coerceAtLeast(1.0) ?: 1.0
         val top = 3.dp.toPx()
         val bottom = (size.height - top).coerceAtLeast(top)
         val path = Path()
+        var point = Offset.Zero
         points.forEachIndexed { index, amount ->
             val x = if (points.size == 1) size.width / 2 else size.width * index / (points.size - 1)
             val y = bottom - (bottom - top) * (amount.toDouble() / peak).toFloat().coerceIn(0f, 1f)
+            point = Offset(x, y)
             if (index == 0) path.moveTo(x, y) else path.lineTo(x, y)
-            if (points.size == 1) drawCircle(color, 2.dp.toPx(), Offset(x, y))
         }
-        clipRect(right = size.width * progress.value) {
-            drawPath(path, color, style = Stroke(2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
+        val stroke = Stroke(2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+        onDrawBehind {
+            clipRect(right = size.width * progress.value) {
+                if (points.size == 1) drawCircle(color, 2.dp.toPx(), point)
+                else drawPath(path, color, style = stroke)
+            }
         }
-    }
+    })
 }
 
 @Composable
 private fun LoanRow(title: String, amount: BigInteger) {
     FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
         Text(title, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Text(signedPkr(amount), color = transactionColor("LEND"), fontWeight = FontWeight.SemiBold)
+        Text(signedPkr(amount), color = if (amount.signum() == 0) MaterialTheme.colorScheme.onSurfaceVariant else
+            transactionColor(if (amount.signum() > 0) "INCOME" else "EXPENSE"), fontWeight = FontWeight.SemiBold)
     }
 }
 

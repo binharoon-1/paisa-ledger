@@ -36,10 +36,10 @@ internal fun ReportBuilderScreen(
     var picker by rememberSaveable { mutableStateOf<Criterion?>(null) }
     var query by rememberSaveable { mutableStateOf("") }
     var search by rememberSaveable { mutableStateOf(false) }
-    var accountIds by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
-    var categoryIds by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
-    var types by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
-    var descriptions by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
+    var accountIds by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
+    var categoryIds by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
+    var types by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
+    var descriptions by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
     var preview by remember { mutableStateOf<Statement?>(null) }
     var error by remember { mutableStateOf(false) }
     fun selected(criterion: Criterion) = when (criterion) {

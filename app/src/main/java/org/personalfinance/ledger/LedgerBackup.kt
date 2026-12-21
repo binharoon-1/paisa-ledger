@@ -156,7 +156,22 @@ internal object LedgerBackup {
         reject("""
             SELECT e.id FROM JournalEntry e LEFT JOIN Posting p ON p.entryId=e.id
             GROUP BY e.id HAVING (e.kind='SUBMISSION' AND COUNT(p.entryId)!=0) OR
-            (e.kind!='SUBMISSION' AND (COUNT(p.entryId)!=2 OR SUM(p.amount)!=0 OR MIN(ABS(p.amount))=0))
+            (e.kind!='SUBMISSION' AND (COUNT(p.entryId)<2 OR
+             (COUNT(p.entryId)>2 AND e.kind NOT IN ('RECEIVE_REPAYMENT','MAKE_REPAYMENT')) OR
+             SUM(p.amount)!=0 OR MIN(ABS(p.amount))=0))
+        """)
+        // A repayment can settle several loans, but only for one person and direction.
+        reject("""
+            SELECT e.id FROM JournalEntry e JOIN Posting p ON p.entryId=e.id
+            LEFT JOIN Account a ON a.id=p.bucketId LEFT JOIN Loan l ON l.id=p.bucketId
+            WHERE e.kind IN ('RECEIVE_REPAYMENT','MAKE_REPAYMENT')
+            GROUP BY e.id HAVING COUNT(a.id)!=1 OR COUNT(l.id)!=COUNT(*)-1 OR
+                COUNT(DISTINCT l.personId)!=1 OR
+                SUM(CASE WHEN e.kind='RECEIVE_REPAYMENT' AND
+                    ((a.id IS NOT NULL AND p.amount>0) OR (l.direction='RECEIVABLE' AND p.amount<0)) THEN 0
+                    WHEN e.kind='MAKE_REPAYMENT' AND
+                    ((a.id IS NOT NULL AND p.amount<0) OR (l.direction='PAYABLE' AND p.amount>0)) THEN 0
+                    ELSE 1 END)>0
         """)
         reject("""
             SELECT id FROM LedgerSettings WHERE id!='ledger' OR currency!='PKR' OR fiscalMonth NOT BETWEEN 1 AND 12

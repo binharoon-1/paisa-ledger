@@ -211,7 +211,7 @@ internal fun StatementView(
             try {
                 withContext(Dispatchers.IO) {
                     requireNotNull(context.contentResolver.openOutputStream(uri, "w")).use { output ->
-                        if (pdf) writePdf(snapshot, output) else writeCsv(snapshot, output)
+                        if (pdf) writePdf(snapshot, output, context) else writeCsv(snapshot, output)
                     }
                 }
                 status = if (pdf) "PDF saved" else "CSV saved"

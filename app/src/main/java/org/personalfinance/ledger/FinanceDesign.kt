@@ -163,6 +163,7 @@ internal fun SettingsContent(
         HomeControl("Manage categories  ›", Modifier.fillMaxWidth(), onClick = onCategories)
         HomeControl("Backup and restore  ›", Modifier.fillMaxWidth(), onClick = onBackup)
     }
+    ReleaseSettings()
     SettingsPanel("Help", "?") {
         SettingsToggle("Show startup tips", tipsEnabled, onTips)
         HomeControl("Replay guided tour  ›", Modifier.fillMaxWidth(), onClick = onTour)
@@ -173,11 +174,11 @@ internal fun SettingsContent(
         horizontalArrangement = Arrangement.Center,
         verticalArrangement = Arrangement.Center
     ) {
-        Text("Created by Abdul Raahim", Modifier.align(Alignment.CenterVertically),
+        Text("Paisa Ledger", Modifier.align(Alignment.CenterVertically),
             color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
         Row(
             Modifier.align(Alignment.CenterVertically).clickable(role = Role.Button) {
-                uriHandler.openUri("https://github.com/binharoon-1")
+                uriHandler.openUri("https://github.com/binharoon-1/paisa-ledger")
             }.padding(horizontal = 8.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -203,7 +204,7 @@ internal fun SettingsContent(
 }
 
 @Composable
-private fun SettingsPanel(title: String, icon: String, content: @Composable ColumnScope.() -> Unit) {
+internal fun SettingsPanel(title: String, icon: String, content: @Composable ColumnScope.() -> Unit) {
     Column(Modifier.fillMaxWidth().glass().padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -229,16 +230,22 @@ private fun SettingsToggle(label: String, checked: Boolean, update: (Boolean) ->
         val knob = androidx.compose.animation.core.animateDpAsState(
             if (checked) 18.dp else 0.dp, androidx.compose.animation.core.tween(CONTROL_MOTION_MS),
             label = "Switch thumb")
+        val track = androidx.compose.animation.animateColorAsState(
+            if (checked) colors.primaryContainer else colors.surfaceContainerHigh,
+            androidx.compose.animation.core.tween(CONTROL_MOTION_MS), label = "Switch track")
+        val thumb = androidx.compose.animation.animateColorAsState(
+            if (checked) colors.primary else colors.outline,
+            androidx.compose.animation.core.tween(CONTROL_MOTION_MS), label = "Switch color")
         Box(Modifier.size(width = 44.dp, height = 26.dp)
-            .background(if (checked) colors.primaryContainer else colors.surfaceContainerHigh, shape)
+            .background(track.value, shape)
             .padding(4.dp), contentAlignment = Alignment.CenterStart) {
-            Box(Modifier.offset(x = knob.value).size(18.dp).background(if (checked) colors.primary else colors.outline, shape))
+            Box(Modifier.offset { androidx.compose.ui.unit.IntOffset(knob.value.roundToPx(), 0) }.size(18.dp).background(thumb.value, shape))
         }
     }
 }
 
 @Composable
-internal fun PageHeader(title: String, onBack: (() -> Unit)? = null, onAdd: (() -> Unit)? = null, brand: Boolean = false) {
+internal fun PageHeader(title: String, onBack: (() -> Unit)? = null, onAdd: (() -> Unit)? = null, brand: Boolean = false, menuOpen: Boolean = false) {
     Row(
         Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -265,7 +272,7 @@ internal fun PageHeader(title: String, onBack: (() -> Unit)? = null, onAdd: (() 
         } else {
             Box(Modifier.weight(1f)) { ScreenHeading(title) }
         }
-        if (onAdd != null) GlassAddButton(false, onAdd)
+        if (onAdd != null) GlassAddButton(menuOpen, onAdd)
     }
 }
 

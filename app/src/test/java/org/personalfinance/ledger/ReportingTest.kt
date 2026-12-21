@@ -50,4 +50,22 @@ class ReportingTest {
         assertEquals(1200.toBigInteger(), trend(HomePeriod.YEAR).income[2])
         assertEquals(450.toBigInteger(), trend(HomePeriod.ALL).expenses.single())
     }
+
+    @Test fun dashboardAmountsAgreeWithReportsAcrossPeriods() {
+        val date = LocalDate.parse("2026-12-21")
+        val cutover = date.minusYears(4)
+        val cash = ReportPosting(1, date.toString(), "INCOME", "", "cash", "ACCOUNT", "Cash", "Salary", 123456)
+        val rows = listOf(cash, cash.copy(kind = "EXPENSE", category = "Rent", amount = -5200),
+            cash.copy(kind = "TRANSFER"), cash.copy(bucketKind = "INCOME", amount = -123456),
+            cash.copy(date = cutover.toString(), amount = 200))
+        for (selection in HomePeriod.entries) {
+            val key = DashboardRequest(selection, cutover, date)
+            val period = selection.resolve(date, cutover, date)
+            val data = summarizeCashFlow(key, period, rows)
+            val report = totals(rows, period)
+            assertEquals(report.income, data.income)
+            assertEquals(report.expense, data.expenses)
+            assertEquals("Rent", data.leaders.getValue("EXPENSE").single().label)
+        }
+    }
 }

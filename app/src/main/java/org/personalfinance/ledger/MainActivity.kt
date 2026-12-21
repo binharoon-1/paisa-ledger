@@ -1,6 +1,10 @@
 package org.personalfinance.ledger
 
 import android.os.Bundle
+import androidx.core.content.edit
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.activity.compose.BackHandler
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -16,23 +20,32 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
-import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.activity.compose.ReportDrawnWhen
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
-        val repository = LedgerRepository(LedgerDatabase.open(applicationContext))
-        val factory = viewModelFactory { initializer { LedgerViewModel(repository) } }
         val preferences = getSharedPreferences("appearance", MODE_PRIVATE)
+        val factory = viewModelFactory { initializer { LedgerViewModel(applicationContext) } }
+        val model = ViewModelProvider(this, factory)[LedgerViewModel::class.java]
+        enableEdgeToEdge()
         setContent {
             var appearance by remember {
                 mutableStateOf(Appearance.entries.find { it.name == preferences.getString("theme", null) }
@@ -50,45 +63,47 @@ class MainActivity : ComponentActivity() {
             var tipIndex by rememberSaveable { mutableIntStateOf(0) }
             fun updateTips(enabled: Boolean) {
                 tipsEnabled = enabled
-                preferences.edit().putBoolean("startup_tips", enabled).apply()
+                preferences.edit { putBoolean("startup_tips", enabled) }
                 if (!enabled && guide == StartupGuide.TIP) guide = null
             }
             LaunchedEffect(Unit) {
                 if (!startupChecked) {
-                    val opened = repository.settings.first() != null
+                    val opened = model.loadedLedger.filterNotNull().first().settings != null
                     val toured = preferences.getBoolean("tour_seen", false)
                     if (!toured && !opened) guide = StartupGuide.TOUR
                     else if (opened && tipsEnabled) {
                         tipIndex = preferences.getInt("next_tip", 0).mod(startupTips.size)
-                        preferences.edit().putInt("next_tip", (tipIndex + 1) % startupTips.size).apply()
+                        preferences.edit { putInt("next_tip", (tipIndex + 1) % startupTips.size) }
                         guide = StartupGuide.TIP
                     }
                     startupChecked = true
                 }
             }
-            SideEffect {
+            LaunchedEffect(appearance) {
                 val dark = appearance != Appearance.LIGHT
                 androidx.core.view.WindowCompat.getInsetsController(window, window.decorView).apply {
                     isAppearanceLightStatusBars = !dark
                     isAppearanceLightNavigationBars = !dark
                 }
             }
-            MaterialTheme(colorScheme = financeColors(appearance)) {
-                FinanceApp(viewModel(factory = factory), appearance, glowEnabled, homeOptions,
+            MaterialTheme(colorScheme = remember(appearance) { financeColors(appearance) }) {
+                FinanceApp(model, appearance, glowEnabled, homeOptions,
                     tipsEnabled, ::updateTips, { guide = StartupGuide.TOUR }, onHomeOptions = { options ->
                     homeOptions = options
-                    preferences.edit().putString("home_period", options.period.name)
-                        .putBoolean("home_top_transactions", options.showTopTransactions).apply()
+                    preferences.edit {
+                        putString("home_period", options.period.name)
+                        putBoolean("home_top_transactions", options.showTopTransactions)
+                    }
                 }, onAppearance = {
                     appearance = it
-                    preferences.edit().putString("theme", it.name).apply()
+                    preferences.edit { putString("theme", it.name) }
                 }, onGlow = {
                     glowEnabled = it
-                    preferences.edit().putBoolean("background_glow", it).apply()
+                    preferences.edit { putBoolean("background_glow", it) }
                 })
                 val startupGuide = guide
                 if (startupGuide != null) GuideDialog(startupGuide, tipIndex, onHideTips = { updateTips(false) }) {
-                    if (startupGuide == StartupGuide.TOUR) preferences.edit().putBoolean("tour_seen", true).apply()
+                    if (startupGuide == StartupGuide.TOUR) preferences.edit { putBoolean("tour_seen", true) }
                     guide = null
                 }
             }
@@ -96,12 +111,27 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-data class LoadedLedger(val settings: LedgerSettings?)
+data class LoadedLedger(
+    val repository: LedgerRepository, val settings: LedgerSettings?,
+    val accounts: List<AccountBalance>, val loans: List<LoanBalance>
+)
 
-class LedgerViewModel(val repository: LedgerRepository) : ViewModel() {
-    val loadedLedger = repository.settings.map(::LoadedLedger).collectForScreen(null)
-    val accounts = repository.accounts.collectForScreen(emptyList())
-    val loans = repository.loans.collectForScreen(emptyList())
+class LedgerViewModel(context: android.content.Context) : ViewModel() {
+    // Start disk work before the first composition. Never show temporary zero balances.
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    val loadedLedger = flow {
+        val repo = LedgerRepository(LedgerDatabase.open(context))
+        emitAll(repo.settings.distinctUntilChanged().flatMapLatest { settings ->
+            if (settings == null) flowOf(LoadedLedger(repo, null, emptyList(), emptyList()))
+            else combine(repo.accounts, repo.loans) { accounts, loans ->
+                LoadedLedger(repo, settings, accounts, loans)
+            }
+        })
+    }.flowOn(Dispatchers.IO).stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    val repository get() = checkNotNull(loadedLedger.value).repository
+    val activityRows by lazy { repository.history.collectForScreen(null) }
+    internal val dashboard by lazy { Dashboard(repository, viewModelScope) }
     var draft by mutableStateOf(OpeningDraft())
         private set
     var reviewed by mutableStateOf<OpeningPlan?>(null)
@@ -155,10 +185,23 @@ private fun FinanceApp(
     onHomeOptions: (HomeOptions) -> Unit, onAppearance: (Appearance) -> Unit, onGlow: (Boolean) -> Unit
 ) {
     val loadedLedger by model.loadedLedger.collectAsStateWithLifecycle()
-    val settings = loadedLedger?.settings
-    val accounts by model.accounts.collectAsStateWithLifecycle()
-    val loans by model.loans.collectAsStateWithLifecycle()
-    val tabs = listOf("Home", "Transactions", "Accounts", "Loans", "Settings")
+    ReportDrawnWhen { loadedLedger != null }
+    val ledger = loadedLedger ?: run {
+        Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background),
+            contentAlignment = androidx.compose.ui.Alignment.Center) {
+            androidx.compose.foundation.Image(androidx.compose.ui.res.painterResource(R.drawable.ic_brand_mark),
+                null, Modifier.size(96.dp))
+        }
+        return
+    }
+    val settings = ledger.settings
+    val accounts = ledger.accounts
+    val loans = ledger.loans
+    val tabs = remember { listOf("Home", "Transactions", "Accounts", "Loans", "Settings") }
+    val loanScroll = rememberLazyListState()
+    val activityScroll = rememberLazyListState()
+    val settingsScroll = androidx.compose.foundation.rememberScrollState()
+    val accountsScroll = androidx.compose.foundation.rememberScrollState()
     val scope = rememberCoroutineScope()
     var settingsError by remember { mutableStateOf(false) }
     var managePeople by rememberSaveable { mutableStateOf(false) }
@@ -167,10 +210,15 @@ private fun FinanceApp(
     var showCategories by rememberSaveable { mutableStateOf(false) }
     var savedTab by rememberSaveable { mutableStateOf("Home") }
     val tab = savedTab.takeIf { it in tabs } ?: "Home"
+    val index = tabs.indexOf(tab)
+    val previous = remember { mutableIntStateOf(index) }
+    val slide = remember(index) { index.compareTo(previous.intValue) }
+    SideEffect { previous.intValue = index }
+    val rtl = androidx.compose.ui.platform.LocalLayoutDirection.current == androidx.compose.ui.unit.LayoutDirection.Rtl
     var showBackup by rememberSaveable { mutableStateOf(false) }
     var quickEntry by rememberSaveable { mutableStateOf<TransactionKind?>(null) }
     var showReport by rememberSaveable { mutableStateOf(false) }
-    var tabHistory by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
+    var tabHistory by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
     var showActions by rememberSaveable { mutableStateOf(false) }
     var showLoanActions by rememberSaveable { mutableStateOf(false) }
     fun back() {
@@ -191,7 +239,7 @@ private fun FinanceApp(
             else -> savedTab = "Home"
         }
     }
-    BackHandler { back() }
+    BackHandler(enabled = tab != "Home" || tabHistory.isNotEmpty() || showBackup || showReport || showActions || quickEntry != null) { back() }
     val floatingChooser = showActions && (tab == "Transactions" || tab == "Home")
     val detail = showReport || (showActions && !floatingChooser) || quickEntry != null || showCategories || showBackup || manageAccounts || managePeople || showAnalytics
     if (floatingChooser) GlassDialog(onDismissRequest = ::back) {
@@ -213,18 +261,16 @@ private fun FinanceApp(
                 showLoanActions = false
                 showCategories = false
                 manageAccounts = false
-                if (it != tab) tabHistory = ArrayList(tabHistory + tab)
+                if (it != tab) tabHistory = (tabHistory - it) + tab
                 savedTab = it
             }
         }) { padding ->
-            if (loadedLedger == null) {
-                Box(Modifier.fillMaxSize().padding(padding), contentAlignment = androidx.compose.ui.Alignment.Center) {
-                    CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
-                }
-                return@Scaffold
+            val detailScroll = remember(tab, showBackup, showCategories, showAnalytics, manageAccounts, managePeople, showReport, showActions, showLoanActions, quickEntry) { androidx.compose.foundation.ScrollState(0) }
+            val scroll = when {
+                !detail && tab == "Settings" -> settingsScroll
+                !detail && tab == "Accounts" -> accountsScroll
+                else -> detailScroll
             }
-
-            val scroll = remember(tab, showBackup, showCategories, showAnalytics, manageAccounts, managePeople, showReport, showActions, showLoanActions, quickEntry) { androidx.compose.foundation.ScrollState(0) }
             val current = settings
             val home = current != null && tab == "Home" && !detail
             val title = when {
@@ -244,11 +290,15 @@ private fun FinanceApp(
             Column(Modifier.fillMaxSize().padding(padding).padding(horizontal = 20.dp)) {
                 if (!showReport && !showBackup) PageHeader(title,
                     onBack = if (detail) ::back else null,
-                    brand = home,
+                    brand = home, menuOpen = floatingChooser,
                     onAdd = if (!detail && current != null && tab != "Settings") ({ when (tab) { "Accounts" -> manageAccounts = true; "Loans" -> managePeople = true; else -> showActions = true } }) else null)
                 Column(
-                    Modifier.weight(1f).fillMaxWidth().revealPage(title)
-                        .then(if (home || showReport || showBackup || quickEntry != null || (!detail && tab == "Transactions")) Modifier else Modifier.verticalScroll(scroll))
+                    Modifier.weight(1f).fillMaxWidth().then(if (showReport) Modifier else Modifier.revealPage(title, direction = when {
+                        detail || current == null -> 0
+                        rtl -> -slide
+                        else -> slide
+                    }))
+                        .then(if (home || showReport || showBackup || quickEntry != null || (!detail && (tab == "Transactions" || tab == "Loans"))) Modifier else Modifier.verticalScroll(scroll))
                         .padding(top = 6.dp, bottom = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
@@ -267,7 +317,7 @@ private fun FinanceApp(
                         GlassTransactionActions(showLoanActions, { showLoanActions = !showLoanActions }) { quickEntry = it }
                     } else {
                         when (tab) {
-                            "Home" -> HomeScreen(model.repository, current, accounts, loans, homeOptions) { showReport = true }
+                            "Home" -> HomeScreen(model.dashboard, current, accounts, loans, homeOptions) { showReport = true }
                             "Accounts" -> {
                                 if (manageAccounts) LookupScreen(model.repository, LookupGroup.ACCOUNT, showHeading = false)
                                 else if (accounts.isEmpty()) EmptyLedgerPanel("Accounts", "No accounts yet",
@@ -278,19 +328,17 @@ private fun FinanceApp(
                                 if (managePeople) LookupScreen(model.repository, LookupGroup.PERSON, showHeading = false)
                                 else {
                                     if (loans.isEmpty()) EmptyLedgerPanel("Loans", "No loans yet",
-                                        "Add a person here, then record a loan from Overview or Activity.",
+                                        "Add a person here, then record a loan from Home or Transactions.",
                                         "Manage people") { managePeople = true }
-                                    val balances = remember(loans) { loans.groupBy { it.personId } }
-                                    balances.values.forEach { personLoans ->
-                                        val person = personLoans.first()
-                                        val net = personLoans.fold(java.math.BigInteger.ZERO) { total, loan ->
-                                            total + loan.amount.toBigInteger()
-                                        }
-                                        LoanTile(person.personId, person.name, net)
+                                    val balances = remember(loans) { loanSummaries(loans) }
+                                    LazyColumn(Modifier.fillMaxSize(), state = loanScroll,
+                                        verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        items(balances, key = { it.personId }) { LoanTile(it) }
                                     }
                                 }
                             }
-                            "Transactions" -> TransactionScreen(model.repository, current.date)
+                            "Transactions" -> TransactionScreen(model.repository, current.date,
+                                historyRows = model.activityRows, listState = activityScroll)
                             "Settings" -> if (showCategories) {
                                 LookupScreen(model.repository, LookupGroup.CATEGORY, showHeading = false)
                             } else {

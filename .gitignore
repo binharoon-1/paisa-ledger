@@ -5,3 +5,24 @@ local.properties
 *.iml
 
 *.hprof
+
+# Keep local signing material, exports and Android data out of source archives.
+*.keystore
+*.jks
+*.p12
+*.pem
+*.key
+*.apk
+*.aab
+*.idsig
+*.pfbackup
+*.db
+*.db-*
+*.sqlite*
+*.csv
+*.xlsx
+*.pdf
+.env
+.env.*
+keystore.properties
+signing.properties

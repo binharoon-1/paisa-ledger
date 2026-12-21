@@ -2,6 +2,7 @@ package org.personalfinance.ledger
 
 import android.content.Context
 import android.graphics.Bitmap
+import androidx.core.graphics.get
 import android.graphics.BitmapFactory
 import android.graphics.Color as Pixel
 import android.net.Uri
@@ -133,21 +134,30 @@ private fun AccountTile(account: AccountBalance, logo: AccountLogo?, enabled: Bo
     }
 }
 
+internal data class LoanSummary(
+    val personId: String, val name: String, val net: java.math.BigInteger, val outstanding: Boolean
+) {
+    val label get() = when {
+        net.signum() > 0 -> "Net owed to you"
+        net.signum() < 0 -> "Net you owe"
+        outstanding -> "Equal balances"
+        else -> "Settled"
+    }
+}
+
+internal fun loanSummaries(loans: List<LoanBalance>) = loans.groupBy { it.personId }.map { (id, rows) ->
+    LoanSummary(id, rows.first().name, rows.sumOf { it.amount.toBigInteger() }, rows.any { it.amount != 0L })
+}
+
 @Composable
-internal fun LoanTile(personId: String, name: String, net: java.math.BigInteger) {
-    val direction = net.signum()
-    val tint = when {
-        direction > 0 -> transactionColor("INCOME")
-        direction < 0 -> transactionColor("EXPENSE")
+internal fun LoanTile(summary: LoanSummary) {
+    val tint = when (summary.net.signum()) {
+        1 -> transactionColor("INCOME")
+        -1 -> transactionColor("EXPENSE")
         else -> null
     }
-    val label = when {
-        direction > 0 -> "Net owed to you"
-        direction < 0 -> "Net you owe"
-        else -> "No net balance"
-    }
-    BalanceTile(name, net.abs(), tint, subtitle = label, colorAmount = true) {
-        PersonPhoto(personId, name, accent = tint)
+    BalanceTile(summary.name, summary.net.abs(), tint, subtitle = summary.label, colorAmount = true) {
+        PersonPhoto(summary.personId, summary.name, accent = tint)
     }
 }
 
@@ -231,7 +241,7 @@ private fun imageTint(bitmap: Bitmap): Color {
     val hsv = FloatArray(3)
     val stride = (maxOf(bitmap.width, bitmap.height) / 40).coerceAtLeast(1)
     for (y in 0 until bitmap.height step stride) for (x in 0 until bitmap.width step stride) {
-        val pixel = bitmap.getPixel(x, y)
+        val pixel = bitmap[x, y]
         val alpha = Pixel.alpha(pixel) / 255f
         if (alpha < .1f) continue
         Pixel.colorToHSV(pixel, hsv)

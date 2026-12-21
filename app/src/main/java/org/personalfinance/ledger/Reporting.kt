@@ -69,12 +69,15 @@ private val wealthKinds = setOf("ACCOUNT", "RECEIVABLE", "PAYABLE")
 
 internal data class StatementLine(
     val date: String, val type: String, val details: String, val note: String,
-    val amount: BigInteger, val balance: BigInteger?, val kind: String = ""
+    val amount: BigInteger, val balance: BigInteger?, val kind: String = "",
+    val account: String = "", val category: String = "", val person: String = "",
+    val entryId: Long = 0
 )
 
 internal data class Statement(
     val title: String, val period: ReportPeriod, val fiscalMonth: Int, val coverage: String,
-    val opening: BigInteger?, val closing: BigInteger?, val lines: List<StatementLine>
+    val opening: BigInteger?, val closing: BigInteger?, val lines: List<StatementLine>,
+    val pdfOpenings: List<StatementLine> = emptyList()
 )
 
 internal fun buildStatement(
@@ -91,6 +94,24 @@ internal fun buildStatement(
         }.total() * multiplier
     }
     var balance = opening
+    // Keep structured labels for the PDF, even when the statement targets just one bucket.
+    val entries = rows.groupBy { it.id }
+    fun line(first: ReportPosting, type: String, details: String, movement: BigInteger): StatementLine {
+        val entry = entries.getValue(first.id)
+        val accounts = entry.filter { it.bucketKind == "ACCOUNT" }.sortedBy { it.amount }
+        val person = entry.firstOrNull { it.bucketKind == "RECEIVABLE" || it.bucketKind == "PAYABLE" }
+        val account = accounts.firstOrNull { it.bucketId == target?.id } ?: accounts.firstOrNull()
+        val category = if (first.kind == "TRANSFER") {
+            val other = accounts.firstOrNull { it != account }
+            (if (movement.signum() > 0 && target != null) "From " else "To ") + other?.label.orEmpty()
+        } else first.category
+        return StatementLine(first.date, type, details, first.note, movement, balance, first.kind,
+            account?.label.orEmpty(), category, person?.label.orEmpty(), first.id)
+    }
+    // Opening entries are not income or new movements in analytics and CSV.
+    val pdfOpenings = scope.filter {
+        it.kind == "OPENING" && period.includes(it.date) && (target == null || it.date == start)
+    }.map { line(it, "Opening", "", it.amount.toBigInteger() * multiplier) }
     val lines = scope.filter { period.includes(it.date) && (it.kind != "OPENING" || (target != null && it.date > start)) }
         .groupBy { it.id }.values.map { postings ->
             val first = postings.first()
@@ -104,7 +125,7 @@ internal fun buildStatement(
                     .joinToString(" → ") { it.label } else first.label
                 listOf(accountNames, first.category).filter(String::isNotBlank).joinToString(" · ")
             } else first.category
-            StatementLine(first.date, type, details, first.note, movement, balance, first.kind)
+            line(first, type, details, movement)
         }
     val coverage = if (period.start.toString() < settings.date)
         "Ledger coverage starts ${settings.date}" else "Full ledger coverage"
@@ -113,5 +134,5 @@ internal fun buildStatement(
         "ACCOUNT" -> "Account statement · ${target.label}"
         else -> "Loan statement · ${target.label}"
     }
-    return Statement(title, period, settings.fiscalMonth, coverage, opening, balance, lines)
+    return Statement(title, period, settings.fiscalMonth, coverage, opening, balance, lines, pdfOpenings)
 }

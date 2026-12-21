@@ -4,6 +4,11 @@ plugins {
     id("com.google.devtools.ksp") version "2.3.10"
     id("androidx.room") version "2.7.2"
 }
+val signupUrl = providers.gradleProperty("paisaSignupUrl").orElse("").get()
+require(signupUrl.isEmpty() ||
+    Regex("https://(forms[.]gle/[A-Za-z0-9_-]+|docs[.]google[.]com/forms/d/e/[A-Za-z0-9_-]+/viewform)").matches(signupUrl)
+) { "Set paisaSignupUrl to a public Google Forms responder link." }
+
 android {
     namespace = "org.personalfinance.ledger"
     compileSdk = 37
@@ -11,11 +16,18 @@ android {
         applicationId = "org.personalfinance.ledger"
         minSdk = 26
         targetSdk = 37
-        versionCode = 2
-        versionName = "1.0"
+        versionCode = 3
+        versionName = "1.1.0"
+        buildConfigField("String", "SIGNUP_URL", "\"$signupUrl\"")
         testInstrumentationRunner = "org.personalfinance.ledger.LedgerSmokeTest"
     }
     buildTypes {
+        // Local performance build. Keep the debug identity for upgrades on the owner's phone.
+        create("personal") {
+            initWith(getByName("release"))
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += "release"
+        }
         create("rehearsal") {
             initWith(getByName("release"))
             applicationIdSuffix = ".rehearsal"
@@ -24,7 +36,10 @@ android {
             matchingFallbacks += "release"
         }
     }
-    buildFeatures { compose = true }
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

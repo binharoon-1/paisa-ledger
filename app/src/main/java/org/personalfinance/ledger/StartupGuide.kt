@@ -23,14 +23,14 @@ internal data class GuideCard(val title: String, val detail: String, val icon: S
 private val tourCards = listOf(
     GuideCard("Welcome to Paisa Ledger", "Start with an empty ledger, add opening balances, or restore an encrypted backup during setup.", "Home"),
     GuideCard("Set up your accounts", "Open Accounts and tap + to add the places you keep money. Add income and expense categories in Settings.", "Accounts"),
-    GuideCard("Record your first transaction", "Tap + on Overview or Activity, choose a type, and enter the amount, date, and account. Tap an Activity tile to see its details.", "Transactions"),
+    GuideCard("Record your first transaction", "Tap + on Overview or Transactions, choose a type, and enter the amount, date, and account. Tap a transaction to see its details.", "Transactions"),
     GuideCard("Track money owed", "Use Lendings & Borrowings in the + menu to record a loan or repayment. The Loans tab shows the net amount per person.", "Loans"),
     GuideCard("Review and protect your data", "Change the cash-flow period on Overview, or tap Generate report to make a PDF or CSV. Create an encrypted backup in Settings.", "Reports")
 )
 
 internal val startupTips = listOf(
     GuideCard("Zoom in on cash flow", "Tap the period beside Cash flow to switch between Today, This month, This year, and All time.", "Home"),
-    GuideCard("Find a transaction", "Search Activity by account, description, date, or type. Tap a result to see the full entry.", "Transactions"),
+    GuideCard("Find a transaction", "Search Transactions by person, account, category, amount, description, date, or type. Tap a result to see the full entry.", "Transactions"),
     GuideCard("Make accounts easy to spot", "Tap the logo slot on an Accounts tile to add a PNG and tint the card.", "Accounts"),
     GuideCard("Build a focused report", "Generate report lets you select multiple accounts, categories, types, or descriptions for a date range.", "Reports"),
     GuideCard("Keep a recovery copy", "Create an encrypted backup from Settings. Use the same password if you need to restore it.", "Settings")

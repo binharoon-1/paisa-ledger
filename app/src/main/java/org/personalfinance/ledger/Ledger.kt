@@ -117,7 +117,7 @@ interface LedgerDao {
     @Query("SELECT * FROM Loan")
     fun activeLoans(): Flow<List<Loan>>
     @Query("""
-        SELECT e.id, e.date, e.kind, e.note, p.amount, a.name AS account,
+        SELECT DISTINCT e.id, e.date, e.kind, e.note, p.amount, a.name AS account,
                destination.name AS destination, c.name AS category, person.name AS person
         FROM JournalEntry e JOIN Posting p ON p.entryId = e.id
         JOIN Account a ON a.id = p.bucketId
@@ -140,15 +140,17 @@ interface LedgerDao {
     @Query("SELECT * FROM Loan WHERE id = :id")
     suspend fun findLoan(id: String): Loan?
     @Query("""
-        SELECT p.amount FROM Posting p JOIN JournalEntry e ON e.id = p.entryId
-        WHERE p.bucketId = :id AND e.date <= :date ORDER BY e.date, e.id
+        SELECT l.id AS loanId, l.personId, l.direction, p.entryId, e.date, p.amount
+        FROM Loan l JOIN Posting p ON p.bucketId=l.id JOIN JournalEntry e ON e.id=p.entryId
     """)
-    suspend fun movementsThrough(id: String, date: String): List<Long>
+    fun loanMovements(): Flow<List<LoanMovement>>
+
     @Query("""
-        SELECT p.amount FROM Posting p JOIN JournalEntry e ON e.id = p.entryId
-        WHERE p.bucketId = :id AND e.date > :date ORDER BY e.date, e.id
+        SELECT l.id AS loanId, l.personId, l.direction, p.entryId, e.date, p.amount
+        FROM Loan l JOIN Posting p ON p.bucketId=l.id JOIN JournalEntry e ON e.id=p.entryId
+        WHERE l.personId=:personId
     """)
-    suspend fun laterMovements(id: String, date: String): List<Long>
+    suspend fun personMovements(personId: String): List<LoanMovement>
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun ensureBucket(row: Bucket)
     @Query("SELECT * FROM JournalEntry WHERE note = :marker AND kind = 'SUBMISSION'")
@@ -162,6 +164,8 @@ interface LedgerDao {
     suspend fun postingCount(id: String): Int
     @Query("SELECT id FROM Account WHERE id = :id")
     suspend fun accountId(id: String): String?
+    @Query("UPDATE JournalEntry SET note = :note WHERE id = :id")
+    suspend fun updateNote(id: Long, note: String)
     @Query("DELETE FROM Posting WHERE entryId = :id")
     suspend fun deletePostings(id: Long)
     @Query("DELETE FROM JournalEntry WHERE id = :id")
@@ -180,10 +184,27 @@ interface LedgerDao {
     """)
     fun reportPostings(): Flow<List<ReportPosting>>
 
+    // Home only needs the account side of cash-flow entries in the selected period.
+    @Query("""
+        SELECT e.id, e.date, e.kind, '' AS note, p.bucketId, 'ACCOUNT' AS bucketKind,
+               '' AS label, COALESCE(c.name, '') AS category, p.amount, e.categoryId,
+               e.createdAt, a.type AS accountType
+        FROM JournalEntry e JOIN Posting p ON e.id=p.entryId
+        JOIN Account a ON a.id=p.bucketId LEFT JOIN Category c ON e.categoryId=c.id
+        WHERE e.date >= :start AND e.date < :end AND e.kind IN ('INCOME', 'EXPENSE')
+    """)
+    fun cashFlow(start: String, end: String): Flow<List<ReportPosting>>
+
+    @Query("SELECT MAX(date) FROM JournalEntry WHERE kind != 'SUBMISSION'")
+    fun lastEntryDate(): Flow<String?>
+
     @Query("""
         SELECT id, name AS label, 'ACCOUNT' AS kind FROM Account
         UNION ALL
-        SELECT l.id, p.name || ' · ' || l.direction || ' · ' || SUBSTR(l.id, 1, 8), l.direction
+        SELECT l.id, p.name || CASE l.direction WHEN 'RECEIVABLE' THEN ' · Owed to you' ELSE ' · You owe' END
+            || ' · ' || COALESCE((SELECT MIN(e.date) FROM Posting x JOIN JournalEntry e ON e.id=x.entryId
+                WHERE x.bucketId=l.id), 'Opening') || ' · #' ||
+                (SELECT MIN(x.entryId) FROM Posting x WHERE x.bucketId=l.id), l.direction
         FROM Loan l JOIN Person p ON p.id = l.personId
         ORDER BY label
     """)
@@ -212,8 +233,12 @@ abstract class LedgerDatabase : RoomDatabase() {
     abstract fun ledger(): LedgerDao
 
     companion object {
-        fun open(context: Context): LedgerDatabase =
-            Room.databaseBuilder(context.applicationContext, LedgerDatabase::class.java, "finance.db").build()
+        @Volatile private var instance: LedgerDatabase? = null
+
+        fun open(context: Context): LedgerDatabase = instance ?: synchronized(this) {
+            instance ?: Room.databaseBuilder(context.applicationContext, LedgerDatabase::class.java, "finance.db")
+                .build().also { instance = it }
+        }
     }
 }
 
@@ -253,6 +278,8 @@ class LedgerRepository(private val database: LedgerDatabase) {
     }
 
     val reportPostings = dao.reportPostings()
+    val lastEntryDate = dao.lastEntryDate()
+    fun cashFlow(period: ReportPeriod) = dao.cashFlow(period.start.toString(), period.end.toString())
     val statementTargets = dao.statementTargets()
 
     suspend fun setFiscalMonth(month: Int) {
@@ -264,6 +291,7 @@ class LedgerRepository(private val database: LedgerDatabase) {
     val activeCategories = dao.activeCategories()
     val people = dao.people()
     val activeLoans = dao.activeLoans()
+    val loanMovements = dao.loanMovements()
     val history = dao.history()
 
     val allAccounts = dao.allAccounts()
@@ -317,7 +345,9 @@ class LedgerRepository(private val database: LedgerDatabase) {
         dao.person(Person(newId(), name.trim()))
     }
 
-    suspend fun loadTransaction(id: Long): TransactionRequest = database.withTransaction {
+    suspend fun loadTransaction(id: Long): TransactionRequest = database.withTransaction { readTransaction(id) }
+
+    private suspend fun readTransaction(id: Long): TransactionRequest {
         val entry = requireNotNull(dao.findEntry(id))
         val kind = TransactionKind.valueOf(entry.kind)
         val postings = dao.entryPostings(id)
@@ -327,10 +357,11 @@ class LedgerRepository(private val database: LedgerDatabase) {
         }
         val counter = postings.first { it.bucketId != account.bucketId }
         val other = when (kind) {
-            TransactionKind.LEND, TransactionKind.BORROW -> requireNotNull(dao.findLoan(counter.bucketId)).personId
+            TransactionKind.LEND, TransactionKind.BORROW,
+            TransactionKind.RECEIVE_REPAYMENT, TransactionKind.MAKE_REPAYMENT -> requireNotNull(dao.findLoan(counter.bucketId)).personId
             else -> entry.categoryId ?: counter.bucketId
         }
-        TransactionRequest(newId(), entry.date, kind, account.bucketId, other,
+        return TransactionRequest(newId(), entry.date, kind, account.bucketId, other,
             formatPkr(kotlin.math.abs(account.amount)), entry.note, id)
     }
 
@@ -359,7 +390,18 @@ class LedgerRepository(private val database: LedgerDatabase) {
 
     suspend fun saveTransaction(request: TransactionRequest) = database.withTransaction {
         if (dao.submission(request.token) != null) return@withTransaction
-        request.replaces?.let { removeTransaction(it) }
+        request.replaces?.let { id ->
+            val original = readTransaction(id)
+            // A description edit must not move payments between loans or orphan repayments.
+            if (original.copy(token = request.token, note = request.note) ==
+                request.copy(amount = formatPkr(parsePaisa(request.amount)))) {
+                dao.updateNote(id, request.note.trim())
+                dao.entry(JournalEntry(date = request.date, kind = "SUBMISSION",
+                    createdAt = System.currentTimeMillis(), note = request.token))
+                return@withTransaction
+            }
+            removeTransaction(id)
+        }
         val settings = requireNotNull(dao.settings()) { "Open the ledger first." }
         val date = runCatching { java.time.LocalDate.parse(request.date) }.getOrNull()
         require(date != null && date.year in 1..9999 && request.date >= settings.date) {
@@ -370,19 +412,19 @@ class LedgerRepository(private val database: LedgerDatabase) {
         val account = requireNotNull(dao.account(request.account)) { "Select an account." }
         val kind = request.kind
         var categoryId: String? = null
-        val (counter, change) = when (kind) {
+        val (offsets, change) = when (kind) {
             TransactionKind.INCOME, TransactionKind.EXPENSE -> {
                 val category = requireNotNull(dao.category(request.other)) { "Select a category." }
                 require(category.kind == kind.name) { "Select a category for this transaction type." }
                 categoryId = category.id
                 val bucket = "internal:${kind.name}"
                 dao.ensureBucket(Bucket(bucket, kind.name))
-                bucket to if (kind == TransactionKind.INCOME) amount else -amount
+                mapOf(bucket to amount) to if (kind == TransactionKind.INCOME) amount else -amount
             }
             TransactionKind.TRANSFER -> {
                 val destination = requireNotNull(dao.account(request.other)) { "Select a destination." }
                 require(destination.id != account.id) { "Select two different accounts." }
-                destination.id to -amount
+                mapOf(destination.id to amount) to -amount
             }
             TransactionKind.LEND, TransactionKind.BORROW -> {
                 val person = requireNotNull(dao.activePerson(request.other)) { "Select a person." }
@@ -390,36 +432,28 @@ class LedgerRepository(private val database: LedgerDatabase) {
                 val id = newId()
                 dao.buckets(listOf(Bucket(id, direction.name)))
                 dao.loan(Loan(id, person.id, direction.name))
-                id to if (direction == Direction.RECEIVABLE) -amount else amount
+                mapOf(id to amount) to if (direction == Direction.RECEIVABLE) -amount else amount
             }
             TransactionKind.RECEIVE_REPAYMENT, TransactionKind.MAKE_REPAYMENT -> {
-                val loan = requireNotNull(dao.findLoan(request.other)) { "Select a loan." }
-                val receiving = kind == TransactionKind.RECEIVE_REPAYMENT
-                require(loan.direction == (if (receiving) Direction.RECEIVABLE else Direction.PAYABLE).name) {
-                    "Select a loan in the correct direction."
-                }
-                val sign = if (receiving) 1 else -1
-                var remaining = dao.movementsThrough(loan.id, request.date)
-                    .fold(java.math.BigInteger.ZERO) { total, movement -> total + movement.toBigInteger() }
-                    .multiply(sign.toBigInteger()) - amount.toBigInteger()
-                require(remaining.signum() >= 0) { "Repayment exceeds principal on this date." }
-                for (movement in dao.laterMovements(loan.id, request.date)) {
-                    remaining += movement.toBigInteger() * sign.toBigInteger()
-                    require(remaining.signum() >= 0) { "This repayment would exceed principal on a later date." }
-                }
-                loan.id to if (receiving) amount else -amount
+                val direction = requireNotNull(kind.repaymentDirection)
+                val options = repaymentOptions(dao.personMovements(request.other), direction, request.date)
+                val parts = options[request.other].orEmpty().allocate(amount, request.date)
+                parts to if (direction == Direction.RECEIVABLE) amount else -amount
             }
             TransactionKind.MAHAANA_GAIN, TransactionKind.MAHAANA_LOSS -> {
                 require(account.type == "SAVINGS" || account.id == "mahaana") { "Select a savings account for a valuation change." }
                 val bucket = "internal:valuation"
                 dao.ensureBucket(Bucket(bucket, "VALUATION"))
-                bucket to if (kind == TransactionKind.MAHAANA_GAIN) amount else -amount
+                mapOf(bucket to amount) to if (kind == TransactionKind.MAHAANA_GAIN) amount else -amount
             }
         }
         val now = System.currentTimeMillis()
         val entry = dao.entry(JournalEntry(date = request.date, kind = kind.name,
             createdAt = now, categoryId = categoryId, note = request.note.trim()))
-        dao.postings(listOf(Posting(entry, account.id, change), Posting(entry, counter, -change)))
+        val counters = offsets.map { (loanId, part) ->
+            Posting(entry, loanId, if (change > 0) -part else part)
+        }
+        dao.postings(listOf(Posting(entry, account.id, change)) + counters)
         dao.entry(JournalEntry(date = request.date, kind = "SUBMISSION", createdAt = now, note = request.token))
     }
 
